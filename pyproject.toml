@@ -1,6 +1,6 @@
 [project]
 name = "q0t-telegram-mcp"
-version = "0.12.0"
+version = "0.12.1"
 description = "Telegram MCP server that actually sends messages"
 requires-python = ">=3.12"
 # Pinned exactly, not floored. 0.9.0 shipped `mcp>=1.0.0` and mcp 2.0 removed
@@ -39,6 +39,18 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tg_mcp"]
+
+# An allowlist, not the default "everything in the repo": without it the sdist
+# carried .claude/, .vscode/ and .superpowers/ (editor and agent state, review
+# diffs) to PyPI. Anything not named here stays out of the release.
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/tg_mcp",
+    "/tests",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+]
 
 [tool.ruff]
 line-length = 120

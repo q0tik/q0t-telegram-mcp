@@ -537,3 +537,7 @@ UV_PUBLISH_TOKEN="$(awk '/^password/{print $3; exit}' ~/.pypirc)" \
 `uv publish` does **not** read `~/.pypirc` (unlike `twine`), so the token has to be passed
 explicitly. Name the files of the version being released: `dist/` accumulates older builds, and
 re-uploading an existing version aborts the run.
+
+The sdist is built from an allowlist in `pyproject.toml` (`[tool.hatch.build.targets.sdist]`).
+A new top-level file that belongs in the release has to be added there; anything else —
+dotfiles, agent notes, local state — stays out.

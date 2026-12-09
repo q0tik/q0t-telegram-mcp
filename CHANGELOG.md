@@ -2,6 +2,15 @@
 
 Notable changes per release. Versions before 0.6.0 are recorded only in git history.
 
+## 0.12.1
+
+### Fixed
+
+- **The sdist no longer ships the whole repository.** It is now built from an allowlist
+  (`src/tg_mcp`, `tests`, `README.md`, `CHANGELOG.md`, `pyproject.toml`); before, editor
+  and agent state (`.claude/`, `.vscode/`, `.superpowers/`) went to PyPI with every
+  release. The wheel was already clean. No code changes.
+
 ## 0.12.0
 
 ### Added
