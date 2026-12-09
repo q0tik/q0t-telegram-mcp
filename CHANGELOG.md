@@ -2,6 +2,30 @@
 
 Notable changes per release. Versions before 0.6.0 are recorded only in git history.
 
+## 0.11.2
+
+### Fixed
+
+- **`TypeNotFoundError` after a network blip is gone at the root.** Telethon's background
+  reconnect opens a new MTProto session and never re-sends `invokeWithLayer`, so Telegram
+  answered that session in its own newest layer. Every user and dialog then failed to parse
+  (`31774388` on `tg_send`/`tg_dialog` by username, `1b97dd66` on `tg_dialogs`), and
+  `tg_send_file` hung, until the process was restarted. Bumping Telethon only helped until the
+  next reconnect, because Telegram ships a layer before any library does. The client is now
+  `LayerPinnedClient`, which re-declares Telethon's layer right after every reconnect and on
+  any answer that fails to parse.
+- **Read-only calls retry once on an unparseable answer** (`tg_me`, `tg_dialogs`, `tg_dialog`,
+  `tg_search`, `tg_download`, `tg_folders`, and resolving a chat for any tool). Writes are not
+  repeated, because the request already ran on Telegram's side. A write fails once, and the
+  next call works.
+- A layer error on `dialog_id` is no longer reported as `Dialog not found`.
+
+### Changed
+
+- `telethon` 1.44.0 → 1.46.0 (TL layer 233). Inline and reply buttons are classified from the
+  layer's new `KeyboardButton.type` / `KeyboardInlineButton.type`, so `tg_dialog` keeps
+  reporting `url` / `webview` / `callback` / `reply`.
+
 ## 0.11.1
 
 ### Fixed
