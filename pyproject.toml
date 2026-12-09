@@ -1,6 +1,6 @@
 [project]
 name = "q0t-telegram-mcp"
-version = "0.11.1"
+version = "0.11.2"
 description = "Telegram MCP server that actually sends messages"
 requires-python = ">=3.12"
 # Pinned exactly, not floored. 0.9.0 shipped `mcp>=1.0.0` and mcp 2.0 removed
@@ -13,9 +13,11 @@ dependencies = [
     # 2.x: FastMCP is now MCPServer in mcp.server.mcpserver, and host/port/
     # transport_security moved off `settings` onto the app factories.
     "mcp==2.0.0",
-    # 1.44.0 (TL layer 227): earlier layers raise TypeNotFoundError on the
-    # Dialog constructor (0xfc89f7f3) that Telegram now returns from getDialogs.
-    "telethon==1.44.0",
+    # 1.46.0 = TL layer 233, the newest on PyPI. The layer only has to be one
+    # Telegram still serves: LayerPinnedClient (tg_mcp/layer.py) re-declares it
+    # after every reconnect, which is what actually stopped TypeNotFoundError.
+    # Bumping this also moves the button types (KeyboardButton.type since 1.46).
+    "telethon==1.46.0",
     # Driven directly in HTTP mode so logging can go to stderr; imported by name
     # in _serve_http, so it is a real dependency of ours, not just mcp's.
     "uvicorn==0.52.1",

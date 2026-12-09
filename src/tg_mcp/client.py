@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import telethon.utils
-from telethon import TelegramClient
-from telethon.errors import AuthKeyError, UnauthorizedError, UsernameNotOccupiedError
+from telethon.errors import (
+    AuthKeyError,
+    TypeNotFoundError,
+    UnauthorizedError,
+    UsernameNotOccupiedError,
+)
 from telethon.errors.common import AuthKeyNotFound
 from telethon.tl import types
 from telethon.tl.functions.messages import (
@@ -43,6 +48,7 @@ from .folders import (
     to_folder,
     would_empty_message,
 )
+from .layer import LayerPinnedClient
 from .media import expand_paths, group_for_albums, missing_files
 from .models import Button, Dialog, Folder, Message, Reaction, UserInfo
 
@@ -88,14 +94,18 @@ def _classify_button(b) -> Button:
     respond: ``url``/``webview`` carry a link to open, and ``reply`` is a bottom
     keyboard that only sends its own text back.
     """
+    # Since Telethon 1.46 (layer with KeyboardButton/KeyboardInlineButton) the
+    # button kind lives in ``raw.type`` (ButtonType* / InlineButtonType*), not
+    # in the class of the button itself.
     raw = getattr(b, "button", None)
-    if isinstance(raw, (types.KeyboardButtonUrl, types.KeyboardButtonUrlAuth)):
-        return Button(text=b.text, kind="url", url=raw.url)
-    if isinstance(raw, (types.KeyboardButtonWebView, types.KeyboardButtonSimpleWebView)):
-        return Button(text=b.text, kind="webview", url=raw.url)
-    if isinstance(raw, types.KeyboardButtonCallback):
+    btype = getattr(raw, "type", None)
+    if isinstance(btype, (types.InlineButtonTypeUrl, types.InlineButtonTypeUrlAuth)):
+        return Button(text=b.text, kind="url", url=btype.url)
+    if isinstance(btype, (types.InlineButtonTypeWebView, types.ButtonTypeSimpleWebView)):
+        return Button(text=b.text, kind="webview", url=btype.url)
+    if isinstance(btype, types.InlineButtonTypeCallback):
         return Button(text=b.text, kind="callback")
-    if type(raw) is types.KeyboardButton:
+    if isinstance(raw, types.KeyboardButton) and isinstance(btype, types.ButtonTypeDefault):
         return Button(text=b.text, kind="reply")
     # Fall back to duck-typing so unknown//future TL button types still degrade
     # usefully rather than all collapsing into "other".
@@ -215,6 +225,30 @@ AUTH_LOSS_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+_R = TypeVar("_R")
+
+
+def _retry_read(fn: Callable[..., Awaitable[_R]]) -> Callable[..., Awaitable[_R]]:
+    """Run a read-only method once more if Telegram's answer did not parse.
+
+    A ``TypeNotFoundError`` means the session drifted onto a TL layer newer than
+    Telethon's; :class:`~tg_mcp.layer.LayerPinnedClient` has re-declared the
+    right one by the time the error reaches here, so a second attempt parses.
+    Only for methods that change nothing on Telegram — repeating a write would
+    repeat its effect, since the request itself did go through.
+    """
+
+    @functools.wraps(fn)
+    async def again_once(self: Any, *args: Any, **kwargs: Any) -> _R:
+        try:
+            return await fn(self, *args, **kwargs)
+        except TypeNotFoundError:
+            print(f"{fn.__name__}: unparseable answer, retrying on the re-declared layer", file=sys.stderr)
+            return await fn(self, *args, **kwargs)
+
+    return again_once
+
+
 class TelegramClientWrapper:
     """Async wrapper around :class:`telethon.TelegramClient`.
 
@@ -224,7 +258,7 @@ class TelegramClientWrapper:
 
     def __init__(self, config: Config) -> None:
         self._config = config
-        self._client: TelegramClient | None = None
+        self._client: LayerPinnedClient | None = None
         # Several tool calls can find the client dead at the same instant; only
         # one of them should reconnect, the rest wait for it.
         self._reconnect_lock = asyncio.Lock()
@@ -240,11 +274,14 @@ class TelegramClientWrapper:
             RuntimeError: If no valid session exists. Run
                 ``q0t-telegram-mcp auth --phone <phone>`` to authenticate first.
         """
+        # LayerPinnedClient: Telethon's auto-reconnect opens a new MTProto
+        # session without re-declaring the TL layer, and Telegram then answers
+        # in its own newest layer — TypeNotFoundError on User/Dialog/... until
+        # restart. The subclass re-declares it; see tg_mcp.layer.
+        #
         # receive_updates=False: this MCP is strictly request/response and never
-        # consumes the update stream. Disabling it stops Telethon from fetching
-        # and deserializing the update difference — the path that raises
-        # TypeNotFoundError when Telegram sends a TL constructor newer than the
-        # installed Telethon layer (the intermittent "garbage bytes" crash).
+        # consumes the update stream, so Telethon need not fetch or deserialize
+        # the update difference.
         #
         # connection_retries=-1: Telethon's default is 5, after which its
         # background reconnect gives up, marks the client disconnected for good
@@ -254,7 +291,7 @@ class TelegramClientWrapper:
         # unlimited (telethon.helpers.retry_range), for both the initial connect
         # and the auto-reconnect loop (MTProtoSender._connect / _reconnect).
         # The cost: connecting with no network waits for it instead of failing.
-        self._client = TelegramClient(
+        self._client = LayerPinnedClient(
             str(self._config.session_path),
             self._config.app_id,
             self._config.api_hash,
@@ -372,6 +409,7 @@ class TelegramClientWrapper:
         """Return True if the current session is authorized with Telegram."""
         return await self._client.is_user_authorized()
 
+    @_retry_read
     async def get_me(self) -> UserInfo:
         """Return information about the currently authenticated account."""
         me = await self._client.get_me()
@@ -383,6 +421,7 @@ class TelegramClientWrapper:
             phone=me.phone,
         )
 
+    @_retry_read
     async def get_dialogs(
         self,
         unread_only: bool = False,
@@ -435,6 +474,7 @@ class TelegramClientWrapper:
             reactions=_extract_reactions(m),
         )
 
+    @_retry_read
     async def get_messages(
         self,
         dialog_id: int | None = None,
@@ -750,6 +790,7 @@ class TelegramClientWrapper:
         entity = await self._resolve_entity(dialog_id=dialog_id, username=username, name=name)
         await self._client.edit_message(entity, message_id, text, parse_mode=_pm(parse_mode))
 
+    @_retry_read
     async def search(
         self,
         query: str,
@@ -787,6 +828,7 @@ class TelegramClientWrapper:
             results.append(await self._to_message(m, chat_id=chat_id, chat_name=chat_name))
         return results
 
+    @_retry_read
     async def download_media(
         self,
         dialog_id: int | None = None,
@@ -822,6 +864,7 @@ class TelegramClientWrapper:
         return {"path": str(Path(path).resolve()) if path else None,
                 "media": _describe_media(message), "size": size}
 
+    @_retry_read
     async def get_folders(self, resolve_names: bool = True) -> list[Folder]:
         """Every chat folder on the account, including the "All chats" entry.
 
@@ -1053,6 +1096,7 @@ class TelegramClientWrapper:
                 skipped.append({"chat": raw, "reason": str(e)})
         return peers, skipped
 
+    @_retry_read
     async def _resolve_entity(
         self,
         dialog_id: int | None = None,
@@ -1063,6 +1107,8 @@ class TelegramClientWrapper:
         if dialog_id is not None:
             try:
                 return await self._client.get_entity(dialog_id)
+            except TypeNotFoundError:
+                raise  # a layer mismatch, not a missing dialog: let _retry_read see it
             except Exception:
                 raise ValueError(f"Dialog not found: id={dialog_id}")
         if username is not None:

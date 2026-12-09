@@ -83,7 +83,7 @@ class TestTelethonRetriesForever:
         wrapper = TelegramClientWrapper(
             Config(app_id=12345, api_hash="fakehash", session_path=Path("/tmp/test/session"))
         )
-        with patch("tg_mcp.client.TelegramClient", return_value=mock_telegram_client) as built:
+        with patch("tg_mcp.client.LayerPinnedClient", return_value=mock_telegram_client) as built:
             await wrapper.connect()
 
         kwargs = built.call_args.kwargs

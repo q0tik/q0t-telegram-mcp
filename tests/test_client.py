@@ -89,7 +89,7 @@ class TestConnectWithoutApiHash:
             config = Config.from_env()
         wrapper = TelegramClientWrapper(config)
 
-        with patch("tg_mcp.client.TelegramClient",
+        with patch("tg_mcp.client.LayerPinnedClient",
                    return_value=mock_telegram_client) as constructed:
             await wrapper.connect()
 
@@ -108,7 +108,7 @@ class TestConnectWithoutApiHash:
             config = Config.from_env()
         wrapper = TelegramClientWrapper(config)
 
-        with patch("tg_mcp.client.TelegramClient",
+        with patch("tg_mcp.client.LayerPinnedClient",
                    return_value=mock_telegram_client) as constructed:
             await wrapper.connect()
 
@@ -138,7 +138,7 @@ class TestConnect:
         )
         wrapper = TelegramClientWrapper(fake_config)
 
-        with patch("tg_mcp.client.TelegramClient", return_value=mock_telegram_client):
+        with patch("tg_mcp.client.LayerPinnedClient", return_value=mock_telegram_client):
             with pytest.raises(RuntimeError, match="auth"):
                 await wrapper.connect()
 
@@ -160,7 +160,7 @@ class TestConnect:
         )
         wrapper = TelegramClientWrapper(fake_config)
 
-        with patch("tg_mcp.client.TelegramClient", return_value=mock_telegram_client):
+        with patch("tg_mcp.client.LayerPinnedClient", return_value=mock_telegram_client):
             await wrapper.connect()  # must not raise
 
         mock_telegram_client.connect.assert_called_once()
@@ -1763,11 +1763,13 @@ class TestClassifyButton:
         return b
 
     def test_url_button_gets_url_kind_and_url(self) -> None:
-        from telethon.tl.types import KeyboardButtonUrl
+        from telethon.tl.types import InlineButtonTypeUrl, KeyboardInlineButton
 
         from tg_mcp.client import _classify_button
 
-        out = _classify_button(self._btn(KeyboardButtonUrl(text="Open", url="https://example.com")))
+        out = _classify_button(
+            self._btn(KeyboardInlineButton(text="Open", type=InlineButtonTypeUrl(url="https://example.com")))
+        )
         assert out.kind == "url"
         assert out.url == "https://example.com"
 
@@ -1775,40 +1777,46 @@ class TestClassifyButton:
         """WebView buttons carry a url but are NOT KeyboardButtonUrl, so Telethon's
         MessageButton.url property returns None for them — they used to fall through
         to kind='other'."""
-        from telethon.tl.types import KeyboardButtonWebView
+        from telethon.tl.types import InlineButtonTypeWebView, KeyboardInlineButton
 
         from tg_mcp.client import _classify_button
 
-        out = _classify_button(self._btn(KeyboardButtonWebView(text="App", url="https://app.example")))
+        out = _classify_button(
+            self._btn(KeyboardInlineButton(text="App", type=InlineButtonTypeWebView(url="https://app.example")))
+        )
         assert out.kind == "webview"
         assert out.url == "https://app.example"
 
     def test_simple_webview_button_is_webview(self) -> None:
-        from telethon.tl.types import KeyboardButtonSimpleWebView
+        from telethon.tl.types import ButtonTypeSimpleWebView, KeyboardButton
 
         from tg_mcp.client import _classify_button
 
-        out = _classify_button(self._btn(KeyboardButtonSimpleWebView(text="App", url="https://s.example")))
+        out = _classify_button(
+            self._btn(KeyboardButton(text="App", type=ButtonTypeSimpleWebView(url="https://s.example")))
+        )
         assert out.kind == "webview"
         assert out.url == "https://s.example"
 
     def test_callback_button_is_callback_with_no_url(self) -> None:
-        from telethon.tl.types import KeyboardButtonCallback
+        from telethon.tl.types import InlineButtonTypeCallback, KeyboardInlineButton
 
         from tg_mcp.client import _classify_button
 
-        out = _classify_button(self._btn(KeyboardButtonCallback(text="Next", data=b"next")))
+        out = _classify_button(
+            self._btn(KeyboardInlineButton(text="Next", type=InlineButtonTypeCallback(data=b"next")))
+        )
         assert out.kind == "callback"
         assert out.url is None
 
     def test_plain_keyboard_button_is_reply_not_callback(self) -> None:
         """Bottom reply keyboards are not clickable via tg_click; they must not be
         advertised as callback targets."""
-        from telethon.tl.types import KeyboardButton
+        from telethon.tl.types import ButtonTypeDefault, KeyboardButton
 
         from tg_mcp.client import _classify_button
 
-        out = _classify_button(self._btn(KeyboardButton(text="Menu")))
+        out = _classify_button(self._btn(KeyboardButton(text="Menu", type=ButtonTypeDefault())))
         assert out.kind == "reply"
 
     def test_unknown_button_type_falls_back_to_other(self) -> None:
@@ -1846,9 +1854,11 @@ class TestClickButtonNonCallback:
     async def test_webview_button_returns_url_instead_of_clicking(
         self, mock_client_wrapper, mock_telegram_client
     ) -> None:
-        from telethon.tl.types import KeyboardButtonWebView
+        from telethon.tl.types import InlineButtonTypeWebView, KeyboardInlineButton
 
-        msg = self._msg_with(KeyboardButtonWebView(text="Target", url="https://w.example"))
+        msg = self._msg_with(
+            KeyboardInlineButton(text="Target", type=InlineButtonTypeWebView(url="https://w.example"))
+        )
         mock_telegram_client.get_messages = AsyncMock(return_value=msg)
         result = await mock_client_wrapper.click_button(name="Alice", message_id=42, text="Target")
         assert result["url"] == "https://w.example"
@@ -1859,9 +1869,9 @@ class TestClickButtonNonCallback:
     ) -> None:
         """A bottom reply-keyboard button previously returned answer=None with an
         unchanged message, indistinguishable from 'the bot stayed quiet'."""
-        from telethon.tl.types import KeyboardButton
+        from telethon.tl.types import ButtonTypeDefault, KeyboardButton
 
-        msg = self._msg_with(KeyboardButton(text="Target"))
+        msg = self._msg_with(KeyboardButton(text="Target", type=ButtonTypeDefault()))
         mock_telegram_client.get_messages = AsyncMock(return_value=msg)
         with pytest.raises(ValueError, match="not clickable"):
             await mock_client_wrapper.click_button(name="Alice", message_id=42, text="Target")

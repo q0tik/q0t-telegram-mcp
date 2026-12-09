@@ -87,7 +87,7 @@ Runtime dependencies are **pinned exactly, not floored**:
 dependencies = [
     "click==8.4.2",
     "mcp==2.0.0",
-    "telethon==1.44.0",
+    "telethon==1.46.0",
     "uvicorn==0.52.1",
 ]
 ```
@@ -103,8 +103,13 @@ test run, which is the point.
 
 Two of the pins carry their own reason:
 
-- **`telethon==1.44.0`** — TL layer 227. Earlier layers raise `TypeNotFoundError` on the
-  `Dialog` constructor (`0xfc89f7f3`) that Telegram now returns from `getDialogs`.
+- **`telethon==1.46.0`** — TL layer 233, the newest on PyPI. The pin is no longer what keeps
+  `TypeNotFoundError` away: Telegram answers in whatever layer the session declared, and
+  `LayerPinnedClient` makes sure every session declares Telethon's own (see *Staying on
+  Telethon's TL layer* below). Earlier bumps (1.44 for `Dialog` `0xfc89f7f3`) only appeared to
+  fix it until the next reconnect. 1.46 also reshaped buttons: `KeyboardButton` and
+  `KeyboardInlineButton` carry the kind in `.type` (`ButtonTypeDefault`,
+  `InlineButtonTypeUrl`, `InlineButtonTypeCallback`, …), which `_classify_button` reads.
 - **`uvicorn==0.52.1`** — a direct dependency, not merely `mcp`'s. `_serve_http` imports it by
   name to drive the ASGI app itself (see §7, *Logging*), so relying on it arriving transitively
   would be borrowing another package's dependency.
@@ -694,6 +699,30 @@ Two layers, both in our code:
   parameter detection unchanged (a test compares them). If the reconnect fails, the reason is
   printed to stderr and the tool runs anyway, so the caller gets Telethon's error in that
   tool's own shape.
+
+- **Staying on Telethon's TL layer (0.11.2).** Telegram serializes answers in the layer a
+  *session* declared with `invokeWithLayer(initConnection(...))`; a session that declared
+  none gets the server's own newest layer, often one no Telethon release knows yet. Telethon
+  declares it once, in `connect()`. Its background reconnect (`MTProtoSender._reconnect`)
+  calls `self._state.reset()`, which starts a new MTProto session, and never declares it
+  again. So the first network blip moved the process onto Telegram's newest layer, and every
+  `User`/`Dialog` from then on failed to parse (`TypeNotFoundError` `31774388` for a user,
+  `1b97dd66` from `getDialogs`) until restart. A restart "fixed" it, and so did each Telethon
+  bump, until the next reconnect. `tg_mcp.layer.LayerPinnedClient`, the `TelegramClient`
+  subclass the wrapper builds, closes that gap. It overrides two private hooks, and
+  `tests/test_layer.py` pins both against the installed Telethon:
+  - `_handle_auto_reconnect`, which the sender schedules after a successful reconnect, first
+    sends `invokeWithLayer(LAYER, initConnection(help.getConfig))`. It mirrors
+    `InvokeWithoutUpdates` as `connect()` does, and builds from a shallow copy of
+    `_init_request` so the shared object is never mutated.
+  - `_call`, the funnel for every request (borrowed senders of other DCs included), sends the
+    same request on that sender when an answer raises `TypeNotFoundError`, then re-raises. It
+    does not retry, because the request did run on Telegram's side and a send would go out
+    twice. Read-only wrapper methods (`get_me`, `get_dialogs`, `get_messages`, `search`,
+    `download_media`, `get_folders`, `_resolve_entity`) carry `@_retry_read` and run once
+    more. A write fails once and the next call works. `LAYER` is Telethon's own constant, so
+    an upgrade carries the fix along. Requests that were in flight during the disconnect are
+    re-sent by Telethon before the hook runs, and they are what the `_call` fallback is for.
 
 - **Auth loss and the watchdog.** Telethon's `_update_loop` polls `getDifference`. When that
   answers `UnauthorizedError` or `AuthKeyError` (`SESSION_REVOKED`, `AUTH_KEY_UNREGISTERED`,

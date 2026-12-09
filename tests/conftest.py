@@ -266,7 +266,7 @@ def mock_client_wrapper(
     if TelegramClientWrapper is not None:
         # Patch TelegramClient inside client.py so the constructor doesn't
         # create a real connection.
-        with patch("tg_mcp.client.TelegramClient", return_value=mock_telegram_client):
+        with patch("tg_mcp.client.LayerPinnedClient", return_value=mock_telegram_client):
             wrapper = TelegramClientWrapper(mock_config)
             # Inject the pre-built mock directly so connect() didn't get called.
             wrapper._client = mock_telegram_client
