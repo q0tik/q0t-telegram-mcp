@@ -37,6 +37,7 @@ Tools marked ✎ change state and are omitted entirely under
 | `tg_folder_delete` ✎ | folder selector | `{"ok": true, "deleted_id": n, "deleted_title": "…"}` | Delete a folder; the chats in it are untouched |
 | `tg_folder_add_chats` ✎ | `chats` (list[str]); folder selector | `{"ok": true, "added": [...], "skipped": [...], "folder": {…}}` | Add chats to a folder |
 | `tg_folder_remove_chats` ✎ | `chats` (list[str]); folder selector | `{"ok": true, "removed": [...], "skipped": [...], "folder": {…}}` | Remove chats from a folder, pinned list included |
+| `tg_join` ✎ | `chats` (list[str], 1–20 @handles); `mute` (bool, default `true`); `archive` (bool, default `true`) | `{"ok": true, "summary": {…}, "results": [...]}` | Join public channels and supergroups; muting and archiving apply only to newly joined ones ([details](#joining-channels)) |
 
 ### Sending several files
 
@@ -154,6 +155,33 @@ folders share a title the call fails naming both IDs rather than guessing.
 - `tg_folder_update` never touches membership, and copies the stored filter rather than
   rebuilding it, so folder settings this server does not model (tab colour, title animation)
   survive an edit made from here.
+
+### Joining channels
+
+`tg_join` joins public channels and supergroups by handle: `jobs_board`, `@jobs_board` and
+`https://t.me/jobs_board` all work. Invite links (`t.me/+…`, `joinchat/…`) name private chats
+and are refused. Every chat comes back in order with a `status`:
+
+| Status | Meaning |
+|--------|---------|
+| `joined` | Newly joined. `muted` / `archived` say whether those steps worked; a failure there is reported as `mute_error` / `archive_error` and does not undo the join |
+| `already_member` | The account was in it already. **Nothing is changed**: your own mute and folder settings for that chat stand |
+| `failed` | With a `reason`: not found, not a channel or supergroup, private or banned, join request pending approval, an invite link. The rest of the batch carries on |
+| `not_attempted` | The batch stopped before this chat: Telegram asked for a flood wait longer than the call can spend (`retry_after` seconds), or the account hit the channel limit |
+
+Resolved chats also carry `id` (the same form as `tg_dialogs`), `title` and `kind`
+(`channel` or `supergroup`). `summary` counts the four statuses.
+
+Pacing is built in, because a burst of joins is what gets an account flood-limited:
+
+- Chats are joined **3 seconds apart**, and a call takes **at most 20** — a full call already
+  runs about a minute, and a longer one risks the MCP client timing out and losing the result
+  of joins that did happen. Split longer lists across calls.
+- A `FLOOD_WAIT` is sat out and the chat retried, as long as the call's total waiting stays
+  within **5 minutes**. A longer wait stops the call: the chat in hand and the rest are
+  `not_attempted` with `retry_after`. Retry those after that many seconds.
+- Muted means muted forever (`mute_until = 2^31 − 1`, what Telegram's apps send for
+  "Disable notifications"); archived means moved to the Archive folder.
 
 ## Disambiguation: when to use `dialog_id` vs `name`
 
@@ -487,7 +515,7 @@ exists and returns an error is a capability the model can see and keep reaching 
 
 | Available in read-only | Hidden in read-only |
 |------------------------|---------------------|
-| `tg_me`, `tg_dialogs`, `tg_dialog`, `tg_search`, `tg_download` | `tg_send`, `tg_send_file`, `tg_forward`, `tg_edit`, `tg_delete`, `tg_react`, `tg_read`, `tg_click` |
+| `tg_me`, `tg_dialogs`, `tg_dialog`, `tg_search`, `tg_download`, `tg_folders` | `tg_send`, `tg_send_file`, `tg_forward`, `tg_edit`, `tg_delete`, `tg_react`, `tg_read`, `tg_click`, `tg_join`, `tg_folder_create`, `tg_folder_update`, `tg_folder_delete`, `tg_folder_add_chats`, `tg_folder_remove_chats` |
 
 Two entries on the hidden side are worth explaining, because they sound passive:
 

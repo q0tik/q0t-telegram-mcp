@@ -2,6 +2,19 @@
 
 Notable changes per release. Versions before 0.6.0 are recorded only in git history.
 
+## 0.12.0
+
+### Added
+
+- **`tg_join`** joins public channels and supergroups by `@handle` (or `t.me/<handle>`), up to
+  20 per call. Each chat reports `joined`, `already_member`, `failed` (with a reason) or
+  `not_attempted`. Newly joined chats are muted forever and moved to the Archive by default
+  (`mute` / `archive`); a chat the account was already in is left exactly as it was, and a
+  failed mute or archive is reported without failing the join. Joins are paced 3 s apart;
+  flood waits are sat out within a 5-minute budget per call, and a longer one stops the call
+  with `retry_after` on the chats it did not reach. It is a write tool, so `TG_READONLY`
+  hides it.
+
 ## 0.11.2
 
 ### Fixed

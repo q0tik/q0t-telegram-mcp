@@ -11,12 +11,22 @@ from typing import Any, TypeVar
 import telethon.utils
 from telethon.errors import (
     AuthKeyError,
+    ChannelInvalidError,
+    ChannelPrivateError,
+    ChannelsTooMuchError,
+    FloodPremiumWaitError,
+    FloodWaitError,
+    InviteRequestSentError,
     TypeNotFoundError,
     UnauthorizedError,
+    UserBannedInChannelError,
+    UsernameInvalidError,
     UsernameNotOccupiedError,
 )
 from telethon.errors.common import AuthKeyNotFound
 from telethon.tl import types
+from telethon.tl.functions.account import UpdateNotifySettingsRequest
+from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import (
     GetDialogFiltersRequest,
     SendReactionRequest,
@@ -223,6 +233,97 @@ AUTH_LOSS_ERRORS: tuple[type[BaseException], ...] = (
     AuthKeyError,
     AuthKeyNotFound,
 )
+
+#: Most chats one :meth:`TelegramClientWrapper.join_channels` call takes. Each
+#: chat is paced :data:`JOIN_PAUSE_SECONDS` apart, so a full batch already runs
+#: about a minute; a longer one risks the MCP client timing out and losing the
+#: result of joins that did happen.
+MAX_JOIN_PER_CALL = 20
+
+#: Seconds between consecutive chats in one join batch. Joining in a burst is
+#: what gets an account flood-limited, or flagged as a spam bot.
+JOIN_PAUSE_SECONDS = 3
+
+#: How long one join batch will sit out Telegram's FloodWait in total. A wait
+#: that would take the batch past it stops the batch instead: the rest is
+#: reported ``not_attempted`` with Telegram's ``retry_after``.
+MAX_JOIN_FLOOD_WAIT_SECONDS = 300
+
+#: ``mute_until`` that means "forever" — the largest 32-bit timestamp, which is
+#: what Telegram's own apps send for "Disable notifications".
+MUTE_FOREVER = 2**31 - 1
+
+#: Folder ID of the Archive in ``folders.editPeerFolders``; 0 is the main list.
+ARCHIVE_FOLDER_ID = 1
+
+_TELEGRAM_HOSTS = ("t.me/", "telegram.me/", "telegram.dog/")
+
+
+class _JoinRefused(Exception):
+    """A chat that cannot be joined, known before or after resolving it; ``str()`` is the reason."""
+
+
+def _public_handle(raw: str) -> str:
+    """Reduce a chat reference to the bare public username it names.
+
+    Accepts ``name``, ``@name`` and ``t.me/name`` links (with or without a
+    scheme, and a trailing post number). Invite links are refused: they name a
+    private chat, which ``channels.joinChannel`` cannot join.
+
+    Raises:
+        _JoinRefused: If *raw* is empty or is an invite link.
+    """
+    text = raw.strip()
+    for scheme in ("https://", "http://"):
+        if text.lower().startswith(scheme):
+            text = text[len(scheme):]
+    for host in _TELEGRAM_HOSTS:
+        if text.lower().startswith(host):
+            text = text[len(host):]
+            break
+    text = text.lstrip("@").split("?", 1)[0]
+    if text.startswith("+") or text.lower().startswith("joinchat/"):
+        raise _JoinRefused("invite link to a private chat; only public @handles can be joined")
+    text = text.split("/", 1)[0]
+    if not text:
+        raise _JoinRefused("empty chat handle")
+    return text
+
+
+def _short_error(exc: BaseException) -> str:
+    """One line, bounded: a per-chat reason must not flood the result."""
+    text = " ".join(str(exc).split())[:200]
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _join_failure(exc: BaseException) -> str:
+    """Why one chat could not be joined, in words a caller can act on."""
+    if isinstance(exc, _JoinRefused):
+        return str(exc)
+    if isinstance(exc, (ValueError, UsernameNotOccupiedError, ChannelInvalidError)):
+        return "not found: no public chat has this username"
+    if isinstance(exc, UsernameInvalidError):
+        return "invalid username"
+    if isinstance(exc, ChannelPrivateError):
+        return "private, or the account is banned from it"
+    if isinstance(exc, UserBannedInChannelError):
+        return "the account is banned in this chat"
+    if isinstance(exc, InviteRequestSentError):
+        return "join request sent; an admin has to approve it"
+    return _short_error(exc)
+
+
+class _FloodStop(Exception):
+    """Telegram asked for a wait longer than the batch may still spend."""
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__(f"flood wait of {seconds}s")
+        self.seconds = seconds
+
+
+#: Sleep used by join batches; a module attribute so tests can stub it without
+#: replacing asyncio.sleep for the whole event loop.
+_sleep = asyncio.sleep
 
 
 _R = TypeVar("_R")
@@ -863,6 +964,136 @@ class TelegramClientWrapper:
         size = os.path.getsize(path) if path else 0
         return {"path": str(Path(path).resolve()) if path else None,
                 "media": _describe_media(message), "size": size}
+
+    async def join_channels(
+        self,
+        chats: Sequence[str],
+        mute: bool = True,
+        archive: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Join public channels and supergroups, one result per chat, in order.
+
+        Each result has ``chat`` (as given) and ``status``:
+
+        * ``joined`` — newly joined; also ``muted``/``archived`` when asked for,
+          with ``mute_error``/``archive_error`` if that step failed. Those
+          failures never undo or fail the join.
+        * ``already_member`` — the account was in it already. Nothing is
+          touched: the owner's own mute and folder choices stand.
+        * ``failed`` — with ``reason``. The batch goes on to the next chat.
+        * ``not_attempted`` — the batch stopped before this chat: a flood wait
+          over the budget (``retry_after`` seconds) or the channel limit.
+
+        Resolved chats also carry ``id`` (same form as tg_dialogs), ``title``
+        and ``kind`` (``channel`` or ``supergroup``).
+
+        Chats are paced :data:`JOIN_PAUSE_SECONDS` apart. A FloodWait is sat
+        out while the batch's total waiting stays within
+        :data:`MAX_JOIN_FLOOD_WAIT_SECONDS`; past that the batch stops.
+
+        Raises:
+            ValueError: If more than :data:`MAX_JOIN_PER_CALL` chats are given.
+            AuthLostError-class errors (:data:`AUTH_LOSS_ERRORS`) propagate:
+                a dead session is not a per-chat failure.
+        """
+        if len(chats) > MAX_JOIN_PER_CALL:
+            raise ValueError(
+                f"At most {MAX_JOIN_PER_CALL} chats per call, got {len(chats)}; split the list"
+            )
+        results: list[dict[str, Any]] = []
+        stopped: dict[str, Any] | None = None
+        budget = [MAX_JOIN_FLOOD_WAIT_SECONDS]
+        for i, raw in enumerate(chats):
+            if stopped is not None:
+                results.append({"chat": raw, "status": "not_attempted", **stopped})
+                continue
+            if i:
+                await _sleep(JOIN_PAUSE_SECONDS)
+            try:
+                results.append(await self._join_one(raw, mute=mute, archive=archive, budget=budget))
+            except _FloodStop as e:
+                stopped = {
+                    "reason": f"Telegram flood limit: retry after {e.seconds}s",
+                    "retry_after": e.seconds,
+                }
+                results.append({"chat": raw, "status": "not_attempted", **stopped})
+            except ChannelsTooMuchError:
+                results.append({
+                    "chat": raw, "status": "failed",
+                    "reason": "the account is in too many channels and supergroups (Telegram's limit)",
+                })
+                stopped = {"reason": "stopped: the account is at Telegram's channel limit"}
+            except AUTH_LOSS_ERRORS:
+                raise
+            except Exception as e:
+                results.append({"chat": raw, "status": "failed", "reason": _join_failure(e)})
+        return results
+
+    async def _join_one(
+        self, raw: str, *, mute: bool, archive: bool, budget: list[int]
+    ) -> dict[str, Any]:
+        """Join one chat; see :meth:`join_channels` for the result shape."""
+        handle = _public_handle(raw)
+        entity = await self._sit_out_flood(lambda: self._client.get_entity(handle), budget)
+        if isinstance(entity, types.ChannelForbidden):
+            raise _JoinRefused("private, or the account is banned from it")
+        if not isinstance(entity, types.Channel):
+            what = "a user or bot" if isinstance(entity, types.User) else "a basic group"
+            raise _JoinRefused(f"not a channel or supergroup: @{handle} is {what}")
+        result: dict[str, Any] = {
+            "chat": raw,
+            "id": telethon.utils.get_peer_id(entity),
+            "title": entity.title,
+            "kind": "supergroup" if entity.megagroup else "channel",
+        }
+        if not entity.left:
+            # Already in it. The owner's mute and folder settings are theirs;
+            # a bulk join must not quietly archive a chat they read every day.
+            result["status"] = "already_member"
+            return result
+
+        await self._sit_out_flood(lambda: self._client(JoinChannelRequest(channel=entity)), budget)
+        result["status"] = "joined"
+        if mute:
+            try:
+                await self._client(UpdateNotifySettingsRequest(
+                    peer=types.InputNotifyPeer(peer=telethon.utils.get_input_peer(entity)),
+                    settings=types.InputPeerNotifySettings(mute_until=MUTE_FOREVER),
+                ))
+                result["muted"] = True
+            except AUTH_LOSS_ERRORS:
+                raise
+            except Exception as e:
+                result["muted"] = False
+                result["mute_error"] = _short_error(e)
+        if archive:
+            try:
+                await self._client.edit_folder(entity, ARCHIVE_FOLDER_ID)
+                result["archived"] = True
+            except AUTH_LOSS_ERRORS:
+                raise
+            except Exception as e:
+                result["archived"] = False
+                result["archive_error"] = _short_error(e)
+        return result
+
+    @staticmethod
+    async def _sit_out_flood(call: Callable[[], Awaitable[_R]], budget: list[int]) -> _R:
+        """Run *call*, waiting out FloodWaits while *budget* (seconds, shared) lasts.
+
+        Raises:
+            _FloodStop: When Telegram asks for more than the budget has left.
+        """
+        while True:
+            try:
+                return await call()
+            except (FloodWaitError, FloodPremiumWaitError) as e:
+                seconds = int(e.seconds)
+                if seconds > budget[0]:
+                    raise _FloodStop(seconds) from e
+                budget[0] -= max(seconds, 1)  # a 0s wait must still spend budget, or this never ends
+                print(f"tg_join: flood wait {seconds}s, sitting it out", file=sys.stderr)
+                await _sleep(seconds)
 
     @_retry_read
     async def get_folders(self, resolve_names: bool = True) -> list[Folder]:

@@ -51,6 +51,7 @@ q0t-telegram-mcp/
 │   ├── test_config.py
 │   ├── test_folders.py
 │   ├── test_http_integration.py
+│   ├── test_join.py
 │   ├── test_layer.py
 │   ├── test_media.py
 │   ├── test_models.py
@@ -74,7 +75,7 @@ than duplicating it here. The two that carry the project's reason for existing:
 | `tg_send` | **Actually send** a message | Use `SendMessage`, not `SaveDraft` |
 | `tg_dialog` | Get messages from a dialog | Parameter names match what the tool advertises |
 
-Read tools (`tg_me`, `tg_dialogs`, `tg_dialog`, `tg_search`, `tg_download`) and write tools
+Read tools (`tg_me`, `tg_dialogs`, `tg_dialog`, `tg_search`, `tg_download`, `tg_folders`) and write tools
 (everything else) are registered separately: `TG_READONLY` omits the writers entirely. When
 adding a tool, put it in `READ_TOOLS` or `WRITE_TOOLS` in `server.py` — a test fails if it is
 in neither.
