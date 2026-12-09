@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse
 
 from .client import (
     CONNECTED,
+    MAX_JOIN_PER_CALL,
     UNAUTHORIZED,
     AuthLostError,
     PartialSendError,
@@ -637,6 +638,25 @@ async def tg_folder_remove_chats(
         return {"error": _folder_error(e)}
 
 
+_JOIN_STATUSES = ("joined", "already_member", "failed", "not_attempted")
+
+
+async def tg_join(
+    ctx: Context,
+    chats: Annotated[list[str], Field(description="Public channels or supergroups to join, by @handle (leading @ optional; t.me/<handle> links work too). At most 20 per call — split longer lists.", min_length=1, max_length=MAX_JOIN_PER_CALL)],
+    mute: Annotated[bool, Field(description="Mute newly joined chats forever. Chats the account was already in are not touched.")] = True,
+    archive: Annotated[bool, Field(description="Move newly joined chats to the Archive. Chats the account was already in are not touched.")] = True,
+) -> dict:
+    """Join public Telegram channels and supergroups by @handle, a few seconds apart. Each chat gets a status: 'joined' (with muted/archived, and mute_error/archive_error if that step failed — the join still stands), 'already_member' (left exactly as it was), 'failed' (with a reason: not found, not a channel, private, banned, join request pending…; the rest of the batch continues), or 'not_attempted' (the batch stopped on a long Telegram flood wait — retry those after retry_after seconds). Private invite links are not supported."""
+    client: TelegramClientWrapper = ctx.request_context.lifespan_context.client
+    try:
+        results = await client.join_channels(chats, mute=mute, archive=archive)
+    except Exception as e:
+        return {"error": _error_message(e)}
+    summary = {status: sum(r["status"] == status for r in results) for status in _JOIN_STATUSES}
+    return {"ok": True, "summary": summary, "results": results}
+
+
 #: Tools that only observe. Nothing here is visible to anyone else on Telegram.
 #: tg_download writes to local disk but changes no account state.
 READ_TOOLS = [tg_me, tg_dialogs, tg_dialog, tg_search, tg_download, tg_folders]
@@ -652,6 +672,7 @@ WRITE_TOOLS = [
     tg_react, tg_delete, tg_edit,
     tg_folder_create, tg_folder_update, tg_folder_delete,
     tg_folder_add_chats, tg_folder_remove_chats,
+    tg_join,
 ]
 
 _READONLY_TRUE = {"1", "true", "yes"}

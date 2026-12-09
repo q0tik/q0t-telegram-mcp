@@ -293,6 +293,28 @@ class TelegramClientWrapper:
 - Resolves entity: `entity = await self._resolve_entity(dialog_id=dialog_id, username=username, name=name)`
 - Calls `await self._client.send_read_acknowledge(entity)`
 
+#### `async join_channels(chats: Sequence[str], mute: bool = True, archive: bool = True) -> list[dict]`
+- Backs `tg_join` (0.12.0). One result per chat, in input order; at most
+  `MAX_JOIN_PER_CALL` (20) chats, else `ValueError` before anything is sent.
+- Per chat: `_public_handle(raw)` strips `@` / `t.me/` and refuses invite links →
+  `get_entity(handle)` (a fresh `contacts.resolveUsername`, so `Channel.left` is current) →
+  anything but a `types.Channel` fails (`ChannelForbidden` as private, users and basic groups
+  as "not a channel or supergroup").
+- `left` false → `already_member`, and **nothing else is sent** — no mute, no archive.
+- Otherwise `channels.JoinChannelRequest`, then, each only if asked and each in its own
+  `try`: `account.UpdateNotifySettingsRequest(InputNotifyPeer(get_input_peer(entity)),
+  InputPeerNotifySettings(mute_until=2**31-1))` and `edit_folder(entity, 1)`. Their failures
+  land in `mute_error` / `archive_error`; the status stays `joined`.
+- Pacing: `_sleep(JOIN_PAUSE_SECONDS)` (3 s) between chats. `_sit_out_flood` waits out
+  `FloodWaitError` / `FloodPremiumWaitError` on both the resolve and the join while the call's
+  shared budget (`MAX_JOIN_FLOOD_WAIT_SECONDS`, 300 s) lasts; a wait beyond it raises
+  `_FloodStop`, and that chat plus the rest become `not_attempted` with `retry_after`.
+  `ChannelsTooMuchError` fails the chat and stops the batch the same way (no `retry_after`).
+- Per-chat failures never stop the batch; `AUTH_LOSS_ERRORS` do propagate — a dead session
+  is not a per-chat problem.
+- `_sleep` is a module alias of `asyncio.sleep` so tests can stub it without replacing the
+  event loop's sleep.
+
 ### Entity resolution — `_resolve_entity`
 
 All three entity-accepting methods delegate to `_resolve_entity`, which applies a fixed priority:
